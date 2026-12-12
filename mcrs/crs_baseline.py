@@ -162,7 +162,9 @@ class CRS_BASELINE:
 
         # Stage 1: Batch retrieval
         if hasattr(self.retrieval, 'batch_text_to_item_retrieval'):
-            batch_retrieval_items = self.retrieval.batch_text_to_item_retrieval(retrieval_inputs, topk=20)
+            # added by patch_bert_rerank.py: the reranker also needs each turn's played songs
+            extra = {"turns": batch_data} if getattr(self.retrieval, "reranker", None) else {}
+            batch_retrieval_items = self.retrieval.batch_text_to_item_retrieval(retrieval_inputs, topk=20, **extra)
         else:
             # Fallback to sequential retrieval if batch method not available
             batch_retrieval_items = [self.retrieval.text_to_item_retrieval(inp, topk=20) for inp in retrieval_inputs]

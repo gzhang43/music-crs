@@ -25,10 +25,10 @@ class BERT_MODEL:
         split_types,
         corpus_types,
         cache_dir: str = "./cache",
-        model_name: str = "bert-base-uncased",
+        model_name: str = os.environ.get("BERT_MODEL_NAME", "bert-base-uncased"),
         device: str | None = None,
         batch_size: int = 32,
-        max_length: int = 128
+        max_length: int = int(os.environ.get("BERT_MAX_LENGTH", "128"))
     ) -> None:
         """Initialize the BERT retriever.
         Args:
@@ -67,6 +67,12 @@ class BERT_MODEL:
             self.build_index()
             self.embeddings, self.track_ids = self._load_index()
 
+        self.reranker = None
+        if os.environ.get("BERT_RERANKER"):
+            from rerank_features import Reranker
+            self.reranker = Reranker(os.environ["BERT_RERANKER"], self.metadata_dict, self.corpus_types,
+                                     self.embeddings.numpy(), self.model_name)
+
     def _load_index(self) -> Tuple[torch.Tensor, List[str]]:
         """Load cached embedding matrix and track id list.
         Returns:
@@ -99,6 +105,16 @@ class BERT_MODEL:
             if isinstance(entity, list):
                 entity = ", ".join(entity)
             metadata_str += f"{corpus_type}: {entity}\n"
+        n_tags = int(os.environ.get("BERT_ITEM_TAGS", "0"))
+        if n_tags:
+            tags = []
+            for tag in metadata.get("tag_list") or []:
+                tag = tag.strip().lower()
+                if tag and tag not in tags:
+                    tags.append(tag)
+            tags = tags[:n_tags]
+            if tags:
+                metadata_str += f"tag_list: {', '.join(tags)}\n"
         return metadata_str
 
     def _mean_pool(self, last_hidden_states: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
@@ -114,6 +130,28 @@ class BERT_MODEL:
         counts = torch.clamp(mask.sum(dim=1), min=1e-9)
         return summed / counts
 
+    def _tokenize(self, texts, prefix):
+        """
+        Tokenizer that adds prefixes when E5 is used.
+        """
+        tok = self.tokenizer
+        if not prefix:
+            return tok(texts, padding=True, truncation=True, max_length=self.max_length, return_tensors="pt")
+        pre = tok(prefix, add_special_tokens=False)["input_ids"]
+        with_special = tok(prefix)["input_ids"]
+        lead = next(i for i in range(len(with_special)) if with_special[i:i + len(pre)] == pre) + len(pre)
+        rows = []
+        for ids in tok([prefix + t for t in texts])["input_ids"]:
+            if len(ids) > self.max_length:
+                ids = ids[:lead] + ids[len(ids) - (self.max_length - lead):]
+            rows.append(ids)
+        input_ids = torch.full((len(rows), max(map(len, rows))), tok.pad_token_id, dtype=torch.long)
+        attention_mask = torch.zeros_like(input_ids)
+        for i, ids in enumerate(rows):
+            input_ids[i, :len(ids)] = torch.tensor(ids)
+            attention_mask[i, :len(ids)] = 1
+        return {"input_ids": input_ids, "attention_mask": attention_mask}
+
     def build_index(self) -> None:
         """Build and persist an embedding index over the loaded corpus."""
         track_ids = list(self.metadata_dict.keys())
@@ -127,13 +165,7 @@ class BERT_MODEL:
         with torch.no_grad():
             for start in range(0, len(corpus_texts), self.batch_size):
                 batch_texts = corpus_texts[start:start + self.batch_size]
-                batch = self.tokenizer(
-                    batch_texts,
-                    padding=True,
-                    truncation=True,
-                    max_length=self.max_length,
-                    return_tensors="pt"
-                )
+                batch = self._tokenize(batch_texts, os.environ.get("BERT_ITEM_PREFIX", ""))
                 batch = {k: v.to(self.device) for k, v in batch.items()}
                 outputs = self.model(**batch)
                 pooled = self._mean_pool(outputs.last_hidden_state, batch["attention_mask"])  # [b, h]
@@ -155,7 +187,7 @@ class BERT_MODEL:
         """
         self.model.eval()
         with torch.no_grad():
-            batch = self.tokenizer([query], padding=True, truncation=True, max_length=self.max_length, return_tensors="pt")
+            batch = self._tokenize([query], os.environ.get("BERT_QUERY_PREFIX", ""))
             batch = {k: v.to(self.device) for k, v in batch.items()}
             outputs = self.model(**batch)
             query_emb = self._mean_pool(outputs.last_hidden_state, batch["attention_mask"])  # [1, h]
@@ -166,7 +198,7 @@ class BERT_MODEL:
         top_indices = torch.topk(scores, k=topk).indices.tolist()
         return [self.track_ids[i] for i in top_indices]
 
-    def batch_text_to_item_retrieval(self, queries: List[str], topk: int) -> List[List[str]]:
+    def batch_text_to_item_retrieval(self, queries: List[str], topk: int, turns=None) -> List[List[str]]:
         """Retrieve top-k track IDs for multiple queries in batch via cosine similarity.
         Args:
             queries: List of user text queries to embed and compare against the corpus.
@@ -176,13 +208,15 @@ class BERT_MODEL:
         """
         self.model.eval()
         with torch.no_grad():
-            batch = self.tokenizer(queries, padding=True, truncation=True, max_length=self.max_length, return_tensors="pt")
+            batch = self._tokenize(queries, os.environ.get("BERT_QUERY_PREFIX", ""))
             batch = {k: v.to(self.device) for k, v in batch.items()}
             outputs = self.model(**batch)
             query_embs = self._mean_pool(outputs.last_hidden_state, batch["attention_mask"])  # [batch, h]
             query_embs = F.normalize(query_embs, p=2, dim=1).cpu()  # [batch, h]
         # Compute cosine similarity for all queries: [N, h] @ [h, batch] -> [N, batch]
         scores = torch.matmul(self.embeddings, query_embs.T)  # [N, batch]
+        if turns is not None:
+            return self.reranker.top(queries, scores.T.numpy(), turns, topk)
         results = []
         topk = min(topk, scores.shape[0])
         for i in range(len(queries)):

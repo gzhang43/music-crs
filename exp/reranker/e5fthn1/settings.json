@@ -1,0 +1,32 @@
+{
+  "model": "/work/11980/gzhang43/ls6/e5-ft-hn1/best",
+  "depth": 200,
+  "trees": 50,
+  "corpus_types": [
+    "track_name",
+    "artist_name",
+    "album_name",
+    "release_date"
+  ],
+  "features": [
+    "E5 score",
+    "E5 rank",
+    "E5 score below the top song",
+    "BM25 score, whole conversation",
+    "BM25 score, latest message",
+    "songs played by its artist",
+    "same artist as the last song",
+    "songs played from its album",
+    "same album as the last song",
+    "E5 similarity to the last song",
+    "average E5 similarity to played songs",
+    "share of its tags on played songs",
+    "years from played songs",
+    "its title is in the latest message",
+    "its artist is in the latest message",
+    "its tags in the latest message",
+    "turn number",
+    "popularity",
+    "release year"
+  ]
+}

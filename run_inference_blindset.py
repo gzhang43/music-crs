@@ -89,13 +89,17 @@ def main(args):
     for item in db:
         user_id = item['user_id']
         session_id = item['session_id']
-        chat_history = item['conversations'][:-1]
-        user_query = item['conversations'][-1]['content']
+        # changed by patch_bert_rerank.py: titles and artists instead of bare track ids
         turn_number = item['conversations'][-1]['turn_number']
+        chat_history, user_query = chat_history_parser(item['conversations'], music_crs, turn_number)
         batch_data.append({
             'user_query': user_query,
             'user_id': user_id,
-            'session_memory': chat_history
+            'session_memory': chat_history,
+            # added by patch_bert_rerank.py
+            'played': [c['content'] for c in item['conversations']
+                       if c['role'] == 'music' and c['turn_number'] < turn_number],
+            'turn_number': turn_number
         })
         metadata.append({
             'session_id': session_id,
